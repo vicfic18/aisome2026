@@ -91,4 +91,4 @@ r1 performed mid with 70% acc (150m params)
 r2 performed mid with 75% acc (400m params)
 
 I want to do r3 again with softlabels and see the difference,
-then call sreekrishna or somebody to translate it to bengali
+then somebody to translate it to bengali
