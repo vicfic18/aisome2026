@@ -57,7 +57,7 @@ LABEL2ID = {v: k for k, v in ID2LABEL.items()}
 MAX_LENGTH = 128
 NUM_EPOCHS = 5
 LEARNING_RATE = 2e-5
-TRAIN_BATCH_SIZE = 16
+TRAIN_BATCH_SIZE = 4
 EVAL_BATCH_SIZE = 16
 WEIGHT_DECAY = 0.01
 EVAL_SIZE = 0.2
@@ -279,6 +279,7 @@ def train() -> None:
         learning_rate=LEARNING_RATE,
         per_device_train_batch_size=TRAIN_BATCH_SIZE,
         per_device_eval_batch_size=EVAL_BATCH_SIZE,
+        gradient_accumulation_steps=4,
         num_train_epochs=NUM_EPOCHS,
         weight_decay=WEIGHT_DECAY,
         # FIX vs notebooks: keep the best checkpoint by macro-F1, not eval_loss.
