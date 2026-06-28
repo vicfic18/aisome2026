@@ -92,3 +92,20 @@ r2 performed mid with 75% acc (400m params)
 
 I want to do r3 again with softlabels and see the difference,
 then somebody to translate it to bengali
+
+### r3 — train.py
+
+Wrote `train.py` to actually do the r3 idea (a script now, not a notebook):
+
+- soft-label training: ~84% of final.tsv rows have graded labels that r1/r2
+  threw away with argmax. There's a SOFT_LABELS toggle that trains soft
+  cross-entropy against the full disagree/agree/neutral distribution (flip it
+  off to get the old hard-label behaviour for comparison).
+- stratified train/eval split so the disagree minority (~17%) actually shows
+  up in eval instead of getting randomly under-sampled.
+- picks the best checkpoint on macro-F1 (what the task scores) instead of loss.
+- prints a real classification report + confusion matrix, then runs on
+  testset.tsv and writes submission.tsv (guid, sentence, predicted_label) —
+  the notebooks never produced a submission.
+- MODEL_ID is one switch: defaults to multilingual xlm-roberta-base for the
+  bn/hi deliverable, swap one line for the English baselines. Runs fp32 on MPS.

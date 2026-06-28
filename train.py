@@ -1,0 +1,350 @@
+"""
+train.py — r3 stance-detection trainer for the AISoMe FIRE 2026 task.
+
+This is a cleaned-up successor to r1-finetune.ipynb / r2-finetune.ipynb.
+The notebooks worked but threw away information and never produced a real
+submission. Each fix below is commented inline with "FIX vs notebooks:".
+
+Quick start
+-----------
+    # dry validation of the non-training logic (no torch/transformers needed):
+    python train.py --dry-run
+
+    # real training (downloads the model, trains on MPS):
+    python train.py
+
+Toggle the two switches at the top of the file:
+    MODEL_ID     -> which encoder to fine-tune (single source of truth)
+    SOFT_LABELS  -> True  = r3 graded soft-cross-entropy (the README idea)
+                    False = r1/r2 hard argmax behaviour, for comparison
+"""
+
+from __future__ import annotations
+
+import argparse
+
+import numpy as np
+import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Configuration — the only knobs you normally touch.
+# ---------------------------------------------------------------------------
+
+# FIX vs notebooks: MODEL_ID is the SINGLE switch between encoders. The
+# notebooks hard-coded an English-only model (ModernBERT / DeBERTa-v3) deep in
+# the cells. The real deliverable is Bengali + Hindi, so the default here is a
+# multilingual encoder that actually covers bn/hi. Swap the line below to run
+# the English baselines for comparison — nothing else changes.
+MODEL_ID = "FacebookAI/xlm-roberta-base"        # multilingual deliverable (default)
+# MODEL_ID = "microsoft/deberta-v3-large"       # r2 English baseline
+# MODEL_ID = "answerdotai/ModernBERT-base"      # r1 English baseline
+
+# FIX vs notebooks: the r3 idea from the README. When True we train against the
+# graded label distribution (disagree/agree/neutral fractions) with a soft
+# cross-entropy loss instead of collapsing it to a single argmax class. ~84% of
+# final.tsv rows carry fractional labels, so argmax discards real signal.
+SOFT_LABELS = True
+
+DATA_PATH = "final.tsv"
+TEST_PATH = "testset.tsv"
+SUBMISSION_PATH = "submission.tsv"
+OUTPUT_DIR = "./results-r3"
+
+LABEL_COLS = ["disagree", "agree", "neutral"]
+ID2LABEL = {0: "disagree", 1: "agree", 2: "neutral"}
+LABEL2ID = {v: k for k, v in ID2LABEL.items()}
+
+MAX_LENGTH = 128
+NUM_EPOCHS = 5
+LEARNING_RATE = 2e-5
+TRAIN_BATCH_SIZE = 16
+EVAL_BATCH_SIZE = 16
+WEIGHT_DECAY = 0.01
+EVAL_SIZE = 0.2
+SEED = 42
+
+
+# ---------------------------------------------------------------------------
+# Data plumbing — kept free of torch/transformers so it can be dry-validated.
+# ---------------------------------------------------------------------------
+
+def load_training_frame(path: str = DATA_PATH) -> pd.DataFrame:
+    """Load final.tsv and attach both hard and soft targets.
+
+    `label`      : int argmax class (used for stratification + metrics, and as
+                   the training target when SOFT_LABELS is False).
+    `soft_label` : the raw [disagree, agree, neutral] distribution, row-normalised
+                   so it sums to 1.0 (used as the training target when SOFT_LABELS
+                   is True).
+    """
+    df = pd.read_csv(path, sep="\t")
+
+    probs = df[LABEL_COLS].astype(float).values
+    # Row-normalise so soft targets are a proper distribution. The SemEval rows
+    # are already one-hot; the GWSD rows are graded fractions that mostly sum to
+    # ~1 already, but normalising guards against rounding drift.
+    row_sums = probs.sum(axis=1, keepdims=True)
+    row_sums[row_sums == 0.0] = 1.0
+    probs = probs / row_sums
+
+    # FIX vs notebooks: we keep the argmax label *and* the full distribution,
+    # instead of overwriting the columns with argmax and losing the graded info.
+    df["label"] = probs.argmax(axis=1).astype(int)
+    df["soft_label"] = list(probs)
+    return df
+
+
+def stratified_split(df: pd.DataFrame, eval_size: float = EVAL_SIZE, seed: int = SEED):
+    """Stratified train/eval split on the hard label.
+
+    FIX vs notebooks: the notebooks used a plain random train_test_split, so the
+    disagree minority (~17% of rows) could be under-represented in eval and make
+    the scored macro-F1 noisy. Stratifying keeps each class's proportion in both
+    splits.
+    """
+    from sklearn.model_selection import train_test_split
+
+    train_df, eval_df = train_test_split(
+        df,
+        test_size=eval_size,
+        random_state=seed,
+        stratify=df["label"],
+    )
+    return train_df.reset_index(drop=True), eval_df.reset_index(drop=True)
+
+
+def load_test_frame(path: str = TEST_PATH) -> pd.DataFrame:
+    """Load the real held-out test set (label columns are blank)."""
+    df = pd.read_csv(path, sep="\t")
+    return df[["guid", "sentence"]].copy()
+
+
+def build_submission_frame(test_df: pd.DataFrame, predicted_ids) -> pd.DataFrame:
+    """Assemble the submission table.
+
+    FIX vs notebooks: the notebooks never ran on testset.tsv and never produced
+    a submission. The task is scored on this file, so we emit exactly
+    (guid, sentence, predicted_label).
+    """
+    predicted_labels = [ID2LABEL[int(i)] for i in predicted_ids]
+    return pd.DataFrame(
+        {
+            "guid": test_df["guid"].values,
+            "sentence": test_df["sentence"].values,
+            "predicted_label": predicted_labels,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metrics — shared by training and final reporting.
+# ---------------------------------------------------------------------------
+
+def _to_hard_labels(label_ids: np.ndarray) -> np.ndarray:
+    """Eval labels arrive as ints (hard mode) or [N,3] distributions (soft mode).
+    Collapse to hard class indices either way so metrics are comparable."""
+    label_ids = np.asarray(label_ids)
+    if label_ids.ndim == 2:
+        return label_ids.argmax(axis=-1)
+    return label_ids.astype(int)
+
+
+def compute_metrics(eval_pred):
+    # FIX vs notebooks: best-checkpoint selection is driven by macro-F1 (the
+    # metric the task actually scores), not eval_loss. We surface accuracy too.
+    from sklearn.metrics import accuracy_score, f1_score
+
+    logits, label_ids = eval_pred
+    predictions = np.asarray(logits).argmax(axis=-1)
+    references = _to_hard_labels(label_ids)
+    return {
+        "accuracy": accuracy_score(references, predictions),
+        "f1": f1_score(references, predictions, average="macro"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dry validation — exercises everything above without any ML dependency.
+# ---------------------------------------------------------------------------
+
+def dry_run() -> None:
+    print("== DRY VALIDATION (no training) ==\n")
+
+    df = load_training_frame()
+    print(f"[load] final.tsv rows: {len(df)}")
+    n_soft = int((np.stack(df["soft_label"].values).max(axis=1) < 0.9999).sum())
+    print(f"[soft] rows with graded (non one-hot) labels: "
+          f"{n_soft} ({n_soft / len(df) * 100:.1f}%)")
+
+    soft_matrix = np.stack(df["soft_label"].values)
+    sums = soft_matrix.sum(axis=1)
+    print(f"[soft] target matrix shape: {soft_matrix.shape}, "
+          f"row sums in [{sums.min():.4f}, {sums.max():.4f}] (should be ~1.0)")
+    print(f"[soft] hard-label class counts: "
+          f"{df['label'].map(ID2LABEL).value_counts().to_dict()}")
+
+    train_df, eval_df = stratified_split(df)
+    print(f"\n[split] train rows: {len(train_df)}, eval rows: {len(eval_df)}")
+    full = df["label"].value_counts(normalize=True).sort_index()
+    ev = eval_df["label"].value_counts(normalize=True).sort_index()
+    for cls in sorted(ID2LABEL):
+        print(f"        {ID2LABEL[cls]:>8}: full={full.get(cls, 0):.3f} "
+              f"eval={ev.get(cls, 0):.3f}")
+    assert eval_df["label"].nunique() == 3, "minority class dropped from eval!"
+
+    test_df = load_test_frame()
+    fake_preds = np.zeros(len(test_df), dtype=int)  # stand-in for model output
+    sub = build_submission_frame(test_df, fake_preds)
+    print(f"\n[submission] testset rows: {len(test_df)}")
+    print(f"[submission] dataframe shape: {sub.shape}, columns: {list(sub.columns)}")
+    assert list(sub.columns) == ["guid", "sentence", "predicted_label"]
+    assert len(sub) == len(test_df)
+
+    print("\n== DRY VALIDATION PASSED ==")
+
+
+# ---------------------------------------------------------------------------
+# Training — heavy imports are local so --dry-run never needs them.
+# ---------------------------------------------------------------------------
+
+def train() -> None:
+    import torch
+    import torch.nn.functional as F
+    from datasets import Dataset
+    from transformers import (
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+        DataCollatorWithPadding,
+        Trainer,
+        TrainingArguments,
+    )
+    from sklearn.metrics import classification_report, confusion_matrix
+
+    # FIX vs notebooks: explicit Apple-Silicon device. Keep everything fp32 —
+    # MPS is unstable with fp16/bf16, so we do NOT enable mixed precision.
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    print(f"Device: {device} | MODEL_ID: {MODEL_ID} | SOFT_LABELS: {SOFT_LABELS}\n")
+
+    df = load_training_frame()
+    train_df, eval_df = stratified_split(df)
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+
+    def to_dataset(frame: pd.DataFrame) -> "Dataset":
+        # Pick the training target column per the SOFT_LABELS toggle. We rename
+        # it to "labels" so the Trainer/collator pick it up automatically.
+        target = "soft_label" if SOFT_LABELS else "label"
+        ds = Dataset.from_pandas(
+            frame[["sentence", target]].rename(columns={target: "labels"}),
+            preserve_index=False,
+        )
+        return ds.map(
+            lambda b: tokenizer(b["sentence"], truncation=True, max_length=MAX_LENGTH),
+            batched=True,
+        )
+
+    train_ds = to_dataset(train_df)
+    eval_ds = to_dataset(eval_df)
+
+    model = AutoModelForSequenceClassification.from_pretrained(
+        MODEL_ID,
+        num_labels=3,
+        id2label=ID2LABEL,
+        label2id=LABEL2ID,
+    )
+
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+
+    # FIX vs notebooks: a custom Trainer that swaps in soft cross-entropy when
+    # SOFT_LABELS is on. Standard Trainer only knows hard-label CE; here the
+    # loss is -sum(target_dist * log_softmax(logits)), i.e. we fit the full
+    # graded distribution. With SOFT_LABELS off it falls back to plain CE so r3
+    # and r1/r2 behaviour are directly comparable.
+    class StanceTrainer(Trainer):
+        def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+            labels = inputs.pop("labels")
+            outputs = model(**inputs)
+            logits = outputs.logits
+            if SOFT_LABELS:
+                log_probs = F.log_softmax(logits, dim=-1)
+                loss = -(labels.float() * log_probs).sum(dim=-1).mean()
+            else:
+                loss = F.cross_entropy(logits, labels.long())
+            return (loss, outputs) if return_outputs else loss
+
+    training_args = TrainingArguments(
+        output_dir=OUTPUT_DIR,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        learning_rate=LEARNING_RATE,
+        per_device_train_batch_size=TRAIN_BATCH_SIZE,
+        per_device_eval_batch_size=EVAL_BATCH_SIZE,
+        num_train_epochs=NUM_EPOCHS,
+        weight_decay=WEIGHT_DECAY,
+        # FIX vs notebooks: keep the best checkpoint by macro-F1, not eval_loss.
+        load_best_model_at_end=True,
+        metric_for_best_model="f1",
+        greater_is_better=True,
+        # FIX vs notebooks: fp32 only on MPS — no fp16/bf16.
+        fp16=False,
+        bf16=False,
+        dataloader_pin_memory=False,
+        logging_strategy="epoch",
+        report_to="none",
+    )
+
+    trainer = StanceTrainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        processing_class=tokenizer,
+        data_collator=data_collator,
+        compute_metrics=compute_metrics,
+    )
+
+    trainer.train()
+
+    # --- Full eval report -------------------------------------------------
+    pred = trainer.predict(eval_ds)
+    eval_logits = pred.predictions
+    eval_pred_ids = np.asarray(eval_logits).argmax(axis=-1)
+    eval_true_ids = _to_hard_labels(pred.label_ids)
+
+    target_names = [ID2LABEL[i] for i in range(3)]
+    print("\n=== Eval classification report ===")
+    print(classification_report(eval_true_ids, eval_pred_ids,
+                                target_names=target_names, digits=4))
+    print("=== Eval confusion matrix (rows=true, cols=pred) ===")
+    print(confusion_matrix(eval_true_ids, eval_pred_ids))
+
+    # --- Real test inference + submission --------------------------------
+    test_df = load_test_frame()
+    test_ds = Dataset.from_pandas(test_df[["sentence"]], preserve_index=False).map(
+        lambda b: tokenizer(b["sentence"], truncation=True, max_length=MAX_LENGTH),
+        batched=True,
+    )
+    test_logits = trainer.predict(test_ds).predictions
+    test_pred_ids = np.asarray(test_logits).argmax(axis=-1)
+
+    submission = build_submission_frame(test_df, test_pred_ids)
+    submission.to_csv(SUBMISSION_PATH, sep="\t", index=False)
+    print(f"\nWrote {len(submission)} predictions to {SUBMISSION_PATH}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate data/split/submission logic without training (no torch).",
+    )
+    args = parser.parse_args()
+    if args.dry_run:
+        dry_run()
+    else:
+        train()
+
+
+if __name__ == "__main__":
+    main()
