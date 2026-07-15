@@ -11,3 +11,11 @@ wheels/
 
 # ignore trained model weights in the repo
 results*
+
+# secrets (Gemini API key lives here)
+.env
+
+# generated data: model predictions + Gemini translations of final.tsv
+submission.tsv
+final_bn.tsv
+final_hi.tsv

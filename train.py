@@ -13,15 +13,17 @@ Quick start
     # real training (downloads the model, trains on MPS):
     python train.py
 
-Toggle the two switches at the top of the file:
+Toggle the switches at the top of the file:
     MODEL_ID     -> which encoder to fine-tune (single source of truth)
     SOFT_LABELS  -> True  = r3 graded soft-cross-entropy (the README idea)
                     False = r1/r2 hard argmax behaviour, for comparison
+    TRAIN_FILES  -> which TSVs make up the training mix (English + translations)
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 
 import numpy as np
 import pandas as pd
@@ -35,7 +37,12 @@ import pandas as pd
 # the cells. The real deliverable is Bengali + Hindi, so the default here is a
 # multilingual encoder that actually covers bn/hi. Swap the line below to run
 # the English baselines for comparison — nothing else changes.
-MODEL_ID = "FacebookAI/xlm-roberta-base"        # multilingual deliverable (default)
+# Two multilingual options for the bn/hi deliverable:
+#   "google/muril-base-cased"      — MuRIL, pretrained on Indian languages;
+#                                    better Bengali/Hindi coverage (default)
+#   "FacebookAI/xlm-roberta-base"  — XLM-R, the previous r3 default
+MODEL_ID = "google/muril-base-cased"
+# MODEL_ID = "FacebookAI/xlm-roberta-base"
 # MODEL_ID = "microsoft/deberta-v3-large"       # r2 English baseline
 # MODEL_ID = "answerdotai/ModernBERT-base"      # r1 English baseline
 
@@ -46,6 +53,18 @@ MODEL_ID = "FacebookAI/xlm-roberta-base"        # multilingual deliverable (defa
 SOFT_LABELS = True
 
 DATA_PATH = "final.tsv"
+
+# Training-data mix. final.tsv is the English base; translate.py produces
+# final_bn.tsv / final_hi.tsv with identical columns and labels. Uncomment them
+# to train on the English+translated mix — listed files that don't exist yet
+# are skipped with a warning. The eval split ALWAYS comes from the English rows
+# only (see make_train_eval), so macro-F1 stays comparable to the r3 baseline.
+TRAIN_FILES = [
+    "final.tsv",
+    # "final_bn.tsv",
+    # "final_hi.tsv",
+]
+
 TEST_PATH = "testset.tsv"
 SUBMISSION_PATH = "submission.tsv"
 OUTPUT_DIR = "./results-r3"
@@ -68,8 +87,13 @@ SEED = 42
 # Data plumbing — kept free of torch/transformers so it can be dry-validated.
 # ---------------------------------------------------------------------------
 
-def load_training_frame(path: str = DATA_PATH) -> pd.DataFrame:
-    """Load final.tsv and attach both hard and soft targets.
+def load_training_frame(paths: list[str] | None = None) -> pd.DataFrame:
+    """Load the TRAIN_FILES mix and attach both hard and soft targets.
+
+    All files share final.tsv's columns/labels and are concatenated into one
+    frame; `source_file` records which file each row came from so the eval
+    split can be restricted to the English rows. Listed files that don't exist
+    yet (translations not generated) are skipped with a warning.
 
     `label`      : int argmax class (used for stratification + metrics, and as
                    the training target when SOFT_LABELS is False).
@@ -77,7 +101,19 @@ def load_training_frame(path: str = DATA_PATH) -> pd.DataFrame:
                    so it sums to 1.0 (used as the training target when SOFT_LABELS
                    is True).
     """
-    df = pd.read_csv(path, sep="\t")
+    if paths is None:
+        paths = TRAIN_FILES
+    frames = []
+    for path in paths:
+        if not os.path.exists(path):
+            print(f"[load] WARNING: {path} not found — skipping")
+            continue
+        frame = pd.read_csv(path, sep="\t")
+        frame["source_file"] = path
+        frames.append(frame)
+    if not frames:
+        raise FileNotFoundError(f"none of TRAIN_FILES exist: {paths}")
+    df = pd.concat(frames, ignore_index=True)
 
     probs = df[LABEL_COLS].astype(float).values
     # Row-normalise so soft targets are a proper distribution. The SemEval rows
@@ -111,6 +147,25 @@ def stratified_split(df: pd.DataFrame, eval_size: float = EVAL_SIZE, seed: int =
         stratify=df["label"],
     )
     return train_df.reset_index(drop=True), eval_df.reset_index(drop=True)
+
+
+def make_train_eval(df: pd.DataFrame, eval_size: float = EVAL_SIZE, seed: int = SEED):
+    """Build the train/eval frames from the (possibly mixed-language) frame.
+
+    Eval rows come ONLY from the English file (DATA_PATH), via the existing
+    stratified split, so the eval macro-F1 stays comparable to the r3 English
+    baseline. Translated rows all go into training, and the combined training
+    frame is shuffled so translations aren't one contiguous block.
+    """
+    english = df[df["source_file"] == DATA_PATH].reset_index(drop=True)
+    translated = df[df["source_file"] != DATA_PATH]
+    train_en, eval_df = stratified_split(english, eval_size=eval_size, seed=seed)
+    train_df = (
+        pd.concat([train_en, translated], ignore_index=True)
+        .sample(frac=1.0, random_state=seed)
+        .reset_index(drop=True)
+    )
+    return train_df, eval_df
 
 
 def load_test_frame(path: str = TEST_PATH) -> pd.DataFrame:
@@ -171,7 +226,8 @@ def dry_run() -> None:
     print("== DRY VALIDATION (no training) ==\n")
 
     df = load_training_frame()
-    print(f"[load] final.tsv rows: {len(df)}")
+    print(f"[load] training rows: {len(df)} "
+          f"(by file: {df['source_file'].value_counts().to_dict()})")
     n_soft = int((np.stack(df["soft_label"].values).max(axis=1) < 0.9999).sum())
     print(f"[soft] rows with graded (non one-hot) labels: "
           f"{n_soft} ({n_soft / len(df) * 100:.1f}%)")
@@ -183,9 +239,14 @@ def dry_run() -> None:
     print(f"[soft] hard-label class counts: "
           f"{df['label'].map(ID2LABEL).value_counts().to_dict()}")
 
-    train_df, eval_df = stratified_split(df)
-    print(f"\n[split] train rows: {len(train_df)}, eval rows: {len(eval_df)}")
-    full = df["label"].value_counts(normalize=True).sort_index()
+    train_df, eval_df = make_train_eval(df)
+    print(f"\n[split] train rows: {len(train_df)} "
+          f"(by file: {train_df['source_file'].value_counts().to_dict()}), "
+          f"eval rows: {len(eval_df)} ({DATA_PATH} only)")
+    assert (eval_df["source_file"] == DATA_PATH).all(), "non-English rows in eval!"
+    # class-proportion check against the ENGLISH rows, since eval is English-only
+    full = (df[df["source_file"] == DATA_PATH]["label"]
+            .value_counts(normalize=True).sort_index())
     ev = eval_df["label"].value_counts(normalize=True).sort_index()
     for cls in sorted(ID2LABEL):
         print(f"        {ID2LABEL[cls]:>8}: full={full.get(cls, 0):.3f} "
@@ -226,7 +287,9 @@ def train() -> None:
     print(f"Device: {device} | MODEL_ID: {MODEL_ID} | SOFT_LABELS: {SOFT_LABELS}\n")
 
     df = load_training_frame()
-    train_df, eval_df = stratified_split(df)
+    train_df, eval_df = make_train_eval(df)
+    print(f"Train mix by file: {train_df['source_file'].value_counts().to_dict()} "
+          f"| eval: {len(eval_df)} rows ({DATA_PATH} only)\n")
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 
