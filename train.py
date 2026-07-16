@@ -61,8 +61,8 @@ DATA_PATH = "final.tsv"
 # only (see make_train_eval), so macro-F1 stays comparable to the r3 baseline.
 TRAIN_FILES = [
     "final.tsv",
-    # "final_bn.tsv",
-    # "final_hi.tsv",
+    "final_bn.tsv",
+    "final_hi.tsv",
 ]
 
 TEST_PATH = "testset.tsv"
@@ -74,7 +74,7 @@ ID2LABEL = {0: "disagree", 1: "agree", 2: "neutral"}
 LABEL2ID = {v: k for k, v in ID2LABEL.items()}
 
 MAX_LENGTH = 128
-NUM_EPOCHS = 5
+NUM_EPOCHS = 8
 LEARNING_RATE = 2e-5
 TRAIN_BATCH_SIZE = 4
 EVAL_BATCH_SIZE = 16
