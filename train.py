@@ -37,12 +37,14 @@ import pandas as pd
 # the cells. The real deliverable is Bengali + Hindi, so the default here is a
 # multilingual encoder that actually covers bn/hi. Swap the line below to run
 # the English baselines for comparison — nothing else changes.
-# Two multilingual options for the bn/hi deliverable:
+# Two multilingual options for the bn/hi deliverable — both are valid choices:
+#   "FacebookAI/xlm-roberta-base"  — XLM-R, broad multilingual (default)
 #   "google/muril-base-cased"      — MuRIL, pretrained on Indian languages;
-#                                    better Bengali/Hindi coverage (default)
-#   "FacebookAI/xlm-roberta-base"  — XLM-R, the previous r3 default
-MODEL_ID = "google/muril-base-cased"
-# MODEL_ID = "FacebookAI/xlm-roberta-base"
+#                                    the r4/r5 runs used this one
+# NB: XLM-R needs noticeably more memory than MuRIL to train (250k-token
+# embedding matrix vs 197k), which matters on a 24 GB Mac.
+MODEL_ID = "FacebookAI/xlm-roberta-base"
+# MODEL_ID = "google/muril-base-cased"
 # MODEL_ID = "microsoft/deberta-v3-large"       # r2 English baseline
 # MODEL_ID = "answerdotai/ModernBERT-base"      # r1 English baseline
 
@@ -67,7 +69,10 @@ TRAIN_FILES = [
 
 TEST_PATH = "testset.tsv"
 SUBMISSION_PATH = "submission.tsv"
-OUTPUT_DIR = "./results-r3"
+# One output dir per run — a shared dir silently overwrites the previous run's
+# checkpoints, which makes it impossible to tell afterwards which model
+# produced which score. Bump this when you change MODEL_ID.
+OUTPUT_DIR = "./results-r6"
 
 LABEL_COLS = ["disagree", "agree", "neutral"]
 ID2LABEL = {0: "disagree", 1: "agree", 2: "neutral"}
