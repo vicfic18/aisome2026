@@ -26,6 +26,12 @@ repo — no commit-message archaeology:
 Both effects are measured twice and both are consistent. **Architecture is
 worth roughly 2.4x the augmentation, in both directions of the grid.**
 
+A step-matched repeat of the mix runs (capped at the English cells' 984
+optimizer steps) shows part of the translation column above is training budget
+rather than translation. At equal budget the deltas are **+0.032 for MuRIL and
++0.012 for XLM-R**, and the architecture effect is unchanged at +0.071 to
++0.092 — roughly **3x** the translation effect. See key finding 4.
+
 ## What was broken in r1 / r2
 
 The two original notebooks (`r1-finetune.ipynb`, `r2-finetune.ipynb`) trained
@@ -298,26 +304,15 @@ Three estimates of the same effect, none of them large:
 | XLM-R fine-tuned | 0.6947 | 0.7270 | **+0.032** | epoch-matched, leak-free |
 | Frozen LaBSE + SVC | 0.6655 | 0.6706 | **+0.005** | step-confound-free |
 
-The two fine-tuned measurements now agree closely (+0.040, +0.032) across
+The two fine-tuned measurements agree closely (+0.040, +0.032) across
 different architectures, and both are clean and reproducible.
 
-**The open question is the gap between the fine-tuned rows and the frozen
-probe.** +0.032–0.040 versus +0.005 is close to an order of magnitude, and the
-most likely explanation is the one confound the fine-tuned rows still carry:
-
-- **The fine-tuned rows are matched on epochs, not optimizer steps.** The mix
-  has 3× the rows, so at 8 epochs it gets 2936 steps against the English
-  cells' 984 — three times the gradient updates. Some unknown fraction of both
-  +0.040 and +0.032 is therefore training budget rather than translation, so
-  **both remain upper bounds.**
-- The frozen probe has no such confound: its classifier is fit to convergence
-  by grid search rather than for a fixed number of steps. That it lands at
-  +0.005 is a reason to suspect the fine-tuned figures are inflated.
-
-**A step-matched run — the mix capped at 984 optimizer steps — is the next
-thing to do, and it should be done before these numbers are quoted anywhere.**
-Until then the honest statement is: translation augmentation is positive, at
-most +0.04, and possibly much smaller.
+**But both are matched on epochs, not optimizer steps.** The mix has 3× the
+rows, so at 8 epochs it gets 2936 steps against the English cells' 984 — three
+times the gradient updates. Part of each figure is therefore training budget
+rather than translation, which is why the frozen probe lands so much lower at
++0.005. **Key finding 4 measures that split directly**; the corrected
+equal-budget figures are +0.032 (MuRIL) and +0.012 (XLM-R).
 
 The earlier claim of **+0.218 was wrong twice over.** It compared a leaked
 0.8093 against an r4 baseline stopped at 5 epochs while still climbing steeply.
@@ -379,6 +374,81 @@ Note also that the frozen probe at 0.6706 outscores *both* fine-tuned MuRIL
 runs. A LaBSE encoder with no fine-tuning at all and an RBF SVM on top beats
 MuRIL fine-tuned on the same mix (0.6431). That is a further argument that the
 encoder, not the training data, was the binding constraint.
+
+### Key finding 4 — the same augmentation is mostly real for MuRIL and mostly training budget for XLM-R
+
+**This is the headline: the translation effect is model-dependent, and in a
+way that is not visible from the epoch-matched grid alone.**
+
+To separate translation from training budget, both mix runs were repeated with
+`--max-steps 984`, capping them at the same optimizer-step count the
+English-only cells received. Everything else is identical — same data, same
+leak fix, same seed, same 489 eval rows, same eight evaluation points.
+
+**Step-matched grid — every cell at 984 optimizer steps:**
+
+| | English | En+bn+hi | Δ translation |
+|---|---|---|---|
+| **MuRIL-base** | 0.6031 | 0.6353 | **+0.032** |
+| **XLM-R-base** | 0.6947 | 0.7065 | **+0.012** |
+| **Δ architecture** | **+0.092** | **+0.071** | |
+
+Comparing mix-at-984 against mix-at-2936 decomposes the original figures:
+
+| Model | Epoch-matched Δ | = translation | + budget | translation share |
+|-------|----------------|---------------|----------|-------------------|
+| MuRIL-base | +0.040 | **+0.032** | +0.008 | 80% |
+| XLM-R-base | +0.032 | **+0.012** | +0.021 | 37% |
+
+For **MuRIL the gain is mostly real** — 80% of it survives equal budget. For
+**XLM-R it is mostly training budget** — nearly two thirds of the apparent
++0.032 was simply seeing three times as many gradient updates, and only +0.012
+is attributable to the translated data itself.
+
+The honest equal-budget statement is: **translation augmentation is worth
+about +0.022 on average, and between +0.012 and +0.032 depending on the
+encoder.**
+
+**Hypothesis, explicitly speculative:** XLM-R may be strong enough on this task
+that Bengali and Hindi paraphrases add little it does not already represent —
+its cross-lingual pretraining already aligns a sentence with its translation,
+so a translated copy carries less new signal than it does for the weaker
+model. MuRIL, further from ceiling here, has more to gain from the extra
+surface variety. **This is a story that fits the numbers, not something the
+experiments test.** Distinguishing it from alternatives (different optimal
+learning rates, different sensitivity to the soft-label objective, or simple
+run-to-run variance on a 489-row eval set) would need runs we have not done.
+
+**The frozen probe is no longer an outlier.** Key finding 2 previously flagged
+the gap between the fine-tuned +0.032–0.040 and LaBSE's +0.005 as an open
+question. At equal budget the fine-tuned figures are +0.012 and +0.032, and
+all three methods now agree that translation augmentation is a small positive.
+The apparent order-of-magnitude discrepancy was the step confound, and it is
+resolved.
+
+**Architecture is unaffected by any of this.** It measures +0.092 in the
+English setting and +0.071 in the step-matched mix setting, against +0.071 to
++0.092 epoch-matched — roughly 3x the step-matched translation effect. Both
+models always saw identical data and identical step counts, so the confound
+never applied to it. This conclusion has now survived every control applied.
+
+**These two runs are ablations, not model candidates.** They are deliberately
+under-trained, and neither should be submitted or quoted as a result. **Full
+r6 at 2936 steps (macro-F1 0.7270) remains the best model on the branch and
+the submission model.** The step-matched runs are excluded from the clean
+ranking above for that reason.
+
+Artifacts, for reproducibility:
+
+| Ablation run | Model | Steps | Accuracy | Macro-F1 | Checkpoint |
+|--------------|-------|-------|----------|----------|------------|
+| r5-stepmatched | MuRIL-base | 984 | 0.6667 | 0.6353 | `results-r5-stepmatched/checkpoint-861` |
+| r6-stepmatched | XLM-R-base | 984 | 0.7280 | 0.7065 | `results-r6-stepmatched/checkpoint-984` |
+
+Per-class, r6-stepmatched: disagree 0.6622 / 0.5904 / 0.6242, agree 0.7248 /
+0.7980 / 0.7596, neutral 0.7563 / 0.7163 / 0.7358. Its `disagree` recall
+(0.5904) is identical to full r6's, so the extra 1952 steps bought precision
+on the minority class (0.6622 → 0.7206) rather than recall.
 
 ## The MPS out-of-memory failures
 
@@ -473,12 +543,18 @@ script, 2445/2445 in `final_hi.tsv` contain Devanagari.
   English-only so macro-F1 stays comparable across runs. We have no Bengali or
   Hindi validation set at all, so every number here is a proxy for performance
   in languages we have never measured.
-- **Neither fine-tuned translation delta is step-controlled.** The mix cells
-  get 2936 optimizer steps against the English cells' 984. Both +0.040 and
-  +0.032 are upper bounds, and the frozen probe's +0.005 suggests the true
-  effect may be much smaller. This is the largest open methodological issue on
-  the branch — see key finding 2. The architecture claim (~+0.09) is unaffected,
-  since both models see identical data and identical step counts.
+- **Quote the step-matched translation deltas, not the epoch-matched ones.**
+  The headline grid's +0.040 / +0.032 are matched on epochs, so they include a
+  training-budget component. The equal-budget figures are +0.032 (MuRIL) and
+  +0.012 (XLM-R) — see key finding 4. The architecture claim (~+0.09) is
+  unaffected and needs no such caveat.
+- **The model-dependence of the translation effect is unexplained.** We can
+  measure that it is +0.032 for MuRIL and +0.012 for XLM-R; we have not tested
+  why. The explanation offered in key finding 4 is speculation.
+- **Everything rests on one 489-row eval split and one seed.** No run has been
+  repeated with a different seed, so we have no estimate of run-to-run
+  variance. Differences of ~0.01 — which includes the XLM-R translation delta
+  — should not be treated as established.
 - **`disagree` is still the weak class** even in r6 — 34 of 83 rows missed.
 - **Translation quality is unaudited.** Nobody who reads Bengali or Hindi has
   looked at the generated files. Stance detection is exactly the kind of task
@@ -538,7 +614,23 @@ mixup happened.
   --train-files final.tsv final_bn.tsv final_hi.tsv \
   --output-dir ./results-r6-xlmr --epochs 8 \
   --submission-path submission_r6_xlmr.tsv
+
+# step-matched ABLATIONS (key finding 4) — deliberately under-trained at the
+# English cells' 984 steps. Not submission candidates.
+.venv/bin/python train.py --model-id google/muril-base-cased \
+  --train-files final.tsv final_bn.tsv final_hi.tsv \
+  --output-dir ./results-r5-stepmatched --max-steps 984 \
+  --submission-path submission_r5_stepmatched.tsv
+
+.venv/bin/python train.py --model-id FacebookAI/xlm-roberta-base \
+  --train-files final.tsv final_bn.tsv final_hi.tsv \
+  --output-dir ./results-r6-stepmatched --max-steps 984 \
+  --submission-path submission_r6_stepmatched.tsv
 ```
+
+`--max-steps` ignores `--epochs` and evaluates eight times across the run, so
+`load_best_model_at_end` chooses from the same number of candidates as the
+epoch-based runs it is being compared against.
 
 The 8-epoch mix run takes roughly an hour on an M-series Mac; English-only is
 about 20 minutes. Frozen-encoder baselines (`embed_svm.py`) take under two
@@ -546,28 +638,14 @@ minutes once the LaBSE embeddings are cached.
 
 ## What to do next, in priority order
 
-1. **Step-matched ablation.** Cap the mix runs at 984 optimizer steps to match
-   the English cells, so the translation delta is measured at equal training
-   budget. The fine-tuned grid says +0.032–0.040 while the frozen probe says
-   +0.005; that gap is most likely the step confound, and it should be resolved
-   before either number is quoted. Use `--max-steps`, which evaluates eight
-   times across the run so checkpoint selection matches the epoch-based runs:
-
-   ```bash
-   .venv/bin/python train.py --model-id google/muril-base-cased \
-     --train-files final.tsv final_bn.tsv final_hi.tsv \
-     --output-dir ./results-r5-stepmatched --max-steps 984 \
-     --submission-path submission_r5_stepmatched.tsv
-
-   .venv/bin/python train.py --model-id FacebookAI/xlm-roberta-base \
-     --train-files final.tsv final_bn.tsv final_hi.tsv \
-     --output-dir ./results-r6-stepmatched --max-steps 984 \
-     --submission-path submission_r6_stepmatched.tsv
-   ```
-
-2. **Get the real bn/hi test set.** Nothing we submit counts until then, and
+1. **Get the real bn/hi test set.** Nothing we submit counts until then, and
    every reported number is a proxy measured in a language the test set is not
-   written in.
+   written in. This is now clearly the top blocker — the modelling questions
+   are in reasonable shape and this one is not.
+2. **Repeat the headline runs across 3 seeds.** Every number on this branch
+   comes from a single seed on a single 489-row split, and several of the
+   conclusions turn on differences of 0.01–0.03. Without a variance estimate we
+   cannot say which of those are real. Cheap and overdue.
 3. **Push on `disagree`** — class weighting, thresholding, or targeted data.
    It is the weakest class in all four cells and the minority class the task
    cares about.
