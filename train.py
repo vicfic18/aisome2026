@@ -43,8 +43,10 @@ import pandas as pd
 #                                    the r4/r5 runs used this one
 # NB: XLM-R needs noticeably more memory than MuRIL to train (250k-token
 # embedding matrix vs 197k), which matters on a 24 GB Mac.
-MODEL_ID = "FacebookAI/xlm-roberta-base"
-# MODEL_ID = "google/muril-base-cased"
+# Set to MuRIL to re-run r5 under the eval-leak fix (see make_train_eval), so
+# the corrected r5 number is directly comparable to the original 0.8093.
+# MODEL_ID = "FacebookAI/xlm-roberta-base"
+MODEL_ID = "google/muril-base-cased"
 # MODEL_ID = "microsoft/deberta-v3-large"       # r2 English baseline
 # MODEL_ID = "answerdotai/ModernBERT-base"      # r1 English baseline
 
@@ -72,7 +74,7 @@ SUBMISSION_PATH = "submission.tsv"
 # One output dir per run — a shared dir silently overwrites the previous run's
 # checkpoints, which makes it impossible to tell afterwards which model
 # produced which score. Bump this when you change MODEL_ID.
-OUTPUT_DIR = "./results-r6"
+OUTPUT_DIR = "./results-r5-fixed"
 
 LABEL_COLS = ["disagree", "agree", "neutral"]
 ID2LABEL = {0: "disagree", 1: "agree", 2: "neutral"}
@@ -159,17 +161,38 @@ def make_train_eval(df: pd.DataFrame, eval_size: float = EVAL_SIZE, seed: int = 
 
     Eval rows come ONLY from the English file (DATA_PATH), via the existing
     stratified split, so the eval macro-F1 stays comparable to the r3 English
-    baseline. Translated rows all go into training, and the combined training
-    frame is shuffled so translations aren't one contiguous block.
+    baseline. Remaining translated rows go into training, and the combined
+    training frame is shuffled so translations aren't one contiguous block.
+
+    FIX (eval leak): translated rows used to ALL go into training, including
+    the bn/hi translations of the eval sentences — same guid, same label. That
+    put a translated copy of every eval row in the training set with the right
+    answer attached, which inflated every run trained on the mix (r5, r6). It
+    is especially severe for cross-lingual models, which are built to map a
+    sentence and its translation to nearly the same representation: a frozen
+    LaBSE + SVC-RBF baseline scored 0.9967 macro-F1 on the leak and 0.6706
+    without it. Exclusion is now by GUID across ALL languages, so a row held
+    out for eval is absent from training in English, Bengali and Hindi alike.
     """
     english = df[df["source_file"] == DATA_PATH].reset_index(drop=True)
     translated = df[df["source_file"] != DATA_PATH]
     train_en, eval_df = stratified_split(english, eval_size=eval_size, seed=seed)
+
+    eval_guids = set(eval_df["guid"])
+    n_before = len(translated)
+    translated = translated[~translated["guid"].isin(eval_guids)]
+    n_dropped = n_before - len(translated)
+    print(f"[split] dropped {n_dropped} translated rows sharing a guid with the "
+          f"eval set (leak fix)")
+
     train_df = (
         pd.concat([train_en, translated], ignore_index=True)
         .sample(frac=1.0, random_state=seed)
         .reset_index(drop=True)
     )
+    print(f"[split] train rows: {len(train_df)} | eval rows: {len(eval_df)}")
+    # Belt-and-braces: no guid may appear in both train and eval, in any language.
+    assert not set(train_df["guid"]) & eval_guids, "eval guid still leaking into train!"
     return train_df, eval_df
 
 
@@ -321,7 +344,22 @@ def train() -> None:
         label2id=LABEL2ID,
     )
 
-    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    # FIX (MPS OOM): pad every batch up to a multiple of 8 rather than to the
+    # longest sequence in the batch. This is a memory fix, not a modelling
+    # change — the attention mask already makes padding a no-op for the loss.
+    #
+    # Why it matters: the training mix has 70 distinct token lengths, so with
+    # plain dynamic padding almost every batch is a new tensor shape. The MPS
+    # caching allocator pools freed blocks by shape and never returns them to
+    # the driver, so unique shapes make the pool ratchet upward forever. Probed
+    # on this exact config: in-use memory sits flat at 2.76 GiB the whole time
+    # while driver allocation climbs 6 -> 30 GiB and dies at step 56 against the
+    # 30.19 GiB watermark (1.7x the 17.76 GiB recommended max). It is not memory
+    # pressure — freeing 9 GB of system RAM changed nothing and the crash was
+    # byte-identical. Rounding to a multiple of 8 collapses 70 lengths into ~11
+    # bucket shapes; driver allocation then plateaus at ~10.7 GiB and stays flat
+    # (verified to step 450), leaving ~19 GiB of headroom.
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer, pad_to_multiple_of=8)
 
     # FIX vs notebooks: a custom Trainer that swaps in soft cross-entropy when
     # SOFT_LABELS is on. Standard Trainer only knows hard-label CE; here the
@@ -402,13 +440,44 @@ def train() -> None:
 
 
 def main() -> None:
+    global MODEL_ID, TRAIN_FILES, OUTPUT_DIR, NUM_EPOCHS, SUBMISSION_PATH
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate data/split/submission logic without training (no torch).",
     )
+    # These four override the constants at the top of the file. They exist so a
+    # queue of runs can be expressed on the command line instead of by editing
+    # the file between runs — hand-editing MODEL_ID/OUTPUT_DIR is exactly how
+    # the r5/r6 mixup happened (every run wrote to ./results-r3 and nobody
+    # could tell afterwards which model produced which score).
+    parser.add_argument("--model-id", default=None, help=f"default: {MODEL_ID}")
+    parser.add_argument(
+        "--train-files",
+        nargs="+",
+        default=None,
+        help=f"training-mix TSVs; default: {' '.join(TRAIN_FILES)}",
+    )
+    parser.add_argument("--output-dir", default=None, help=f"default: {OUTPUT_DIR}")
+    parser.add_argument("--epochs", type=int, default=None,
+                        help=f"default: {NUM_EPOCHS}")
+    parser.add_argument("--submission-path", default=None,
+                        help=f"default: {SUBMISSION_PATH}")
     args = parser.parse_args()
+
+    if args.model_id is not None:
+        MODEL_ID = args.model_id
+    if args.train_files is not None:
+        TRAIN_FILES = args.train_files
+    if args.output_dir is not None:
+        OUTPUT_DIR = args.output_dir
+    if args.epochs is not None:
+        NUM_EPOCHS = args.epochs
+    if args.submission_path is not None:
+        SUBMISSION_PATH = args.submission_path
+
     if args.dry_run:
         dry_run()
     else:

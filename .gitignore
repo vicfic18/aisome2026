@@ -17,5 +17,13 @@ results*
 
 # generated data: model predictions + Gemini translations of final.tsv
 submission.tsv
+submission_*.tsv
 final_bn.tsv
 final_hi.tsv
+
+# training logs — mostly carriage-return progress bars, 100s of KB each.
+# The numbers that matter are transcribed into README_AADIT.md.
+*.log
+
+# cached frozen sentence embeddings (embed_svm.py) — regenerable, ~10s of MB
+embeddings/
