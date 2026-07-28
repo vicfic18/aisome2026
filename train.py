@@ -82,6 +82,14 @@ LABEL2ID = {v: k for k, v in ID2LABEL.items()}
 
 MAX_LENGTH = 128
 NUM_EPOCHS = 8
+# When set, train for exactly this many optimizer steps and ignore NUM_EPOCHS.
+# This exists for the step-matched ablation: the mix has 3x the rows of the
+# English-only set, so at equal EPOCHS it receives 3x the gradient updates
+# (2936 vs 984) and any measured "translation gain" is partly just a bigger
+# training budget. Capping the mix at the English cell's 984 steps removes that
+# confound. Evaluation switches to a step schedule with eight evaluations
+# across the run, so best-checkpoint selection matches the epoch-based runs.
+MAX_STEPS: int | None = None
 LEARNING_RATE = 2e-5
 TRAIN_BATCH_SIZE = 4
 EVAL_BATCH_SIZE = 16
@@ -378,15 +386,33 @@ def train() -> None:
                 loss = F.cross_entropy(logits, labels.long())
             return (loss, outputs) if return_outputs else loss
 
+    # Step-matched mode evaluates on a step schedule instead of per epoch, with
+    # eight evaluations across the run so load_best_model_at_end has the same
+    # number of candidates as the 8-epoch runs it is being compared against.
+    if MAX_STEPS is not None:
+        eval_kwargs = dict(
+            max_steps=MAX_STEPS,
+            eval_strategy="steps",
+            save_strategy="steps",
+            eval_steps=max(1, MAX_STEPS // 8),
+            save_steps=max(1, MAX_STEPS // 8),
+        )
+        print(f"Step-matched mode: {MAX_STEPS} optimizer steps, evaluating every "
+              f"{max(1, MAX_STEPS // 8)} steps (NUM_EPOCHS ignored)\n")
+    else:
+        eval_kwargs = dict(
+            num_train_epochs=NUM_EPOCHS,
+            eval_strategy="epoch",
+            save_strategy="epoch",
+        )
+
     training_args = TrainingArguments(
         output_dir=OUTPUT_DIR,
-        eval_strategy="epoch",
-        save_strategy="epoch",
+        **eval_kwargs,
         learning_rate=LEARNING_RATE,
         per_device_train_batch_size=TRAIN_BATCH_SIZE,
         per_device_eval_batch_size=EVAL_BATCH_SIZE,
         gradient_accumulation_steps=4,
-        num_train_epochs=NUM_EPOCHS,
         weight_decay=WEIGHT_DECAY,
         # FIX vs notebooks: keep the best checkpoint by macro-F1, not eval_loss.
         load_best_model_at_end=True,
@@ -440,7 +466,7 @@ def train() -> None:
 
 
 def main() -> None:
-    global MODEL_ID, TRAIN_FILES, OUTPUT_DIR, NUM_EPOCHS, SUBMISSION_PATH
+    global MODEL_ID, TRAIN_FILES, OUTPUT_DIR, NUM_EPOCHS, SUBMISSION_PATH, MAX_STEPS
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -463,6 +489,14 @@ def main() -> None:
     parser.add_argument("--output-dir", default=None, help=f"default: {OUTPUT_DIR}")
     parser.add_argument("--epochs", type=int, default=None,
                         help=f"default: {NUM_EPOCHS}")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Train for exactly N optimizer steps, ignoring --epochs, and "
+             "evaluate 8 times across the run. Used for the step-matched "
+             "ablation (cap the mix at the English cells' 984 steps).",
+    )
     parser.add_argument("--submission-path", default=None,
                         help=f"default: {SUBMISSION_PATH}")
     args = parser.parse_args()
@@ -475,6 +509,8 @@ def main() -> None:
         OUTPUT_DIR = args.output_dir
     if args.epochs is not None:
         NUM_EPOCHS = args.epochs
+    if args.max_steps is not None:
+        MAX_STEPS = args.max_steps
     if args.submission_path is not None:
         SUBMISSION_PATH = args.submission_path
 
