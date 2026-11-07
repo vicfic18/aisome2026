@@ -99,13 +99,14 @@ And one boundary matters more than the headline score: **0.7806 is an English ev
 
 The implementation is organized around the full path from source data to target-language predictions:
 
-- `scripts/data_pipeline.py` — download, harmonize, and split GWSD and SemEval data.
-- `scripts/eda.py` — inspect class balance, annotator disagreement, lexical shift, and the None class.
-- `scripts/llm_augmentation.py` — Gemini generation, SBERT similarity, NLI verification, and augmentation export.
-- `model.py` and `losses.py` — MuRIL evidence and projection heads, evidential loss, Dirichlet consistency, and Sinkhorn OT.
-- `train.py` and `evaluate.py` — training, checkpoint selection, and validation metrics.
-- `predict.py` — Hindi/Bengali inference and unsupervised diagnostics.
-- `visualize.py` — figures generated from the processed data and model outputs.
+- `config.py` and `dataset.py` : define the shared configuration and prepare the datasets used across training, evaluation, and inference.
+- `scripts/data_pipeline.py` : download, harmonize, and split GWSD and SemEval data.
+- `scripts/eda.py` : inspect class balance, annotator disagreement, lexical shift, and the None class.
+- `scripts/llm_augmentation.py` : Gemini generation, SBERT similarity, NLI verification, and augmentation export.
+- `model.py` and `losses.py` : MuRIL evidence and projection heads, evidential loss, Dirichlet consistency, and Sinkhorn OT.
+- `train.py` and `evaluate.py` : training, checkpoint selection, and validation metrics.
+- `predict.py` : Hindi/Bengali inference and unsupervised diagnostics.
+- `visualize.py` : figures generated from the processed data and model outputs.
 
 For dependencies, exact commands, data paths, and the full repository map, see [`README.md`](README.md). The research paper is included in the repository as well.
 
