@@ -1,0 +1,14 @@
+torch>=2.1.0
+transformers>=4.40.0
+sentence-transformers>=3.0.0
+sentencepiece>=0.2.0
+pandas>=2.2.0
+pyarrow>=17.0.0
+openpyxl>=3.1.5
+numpy>=2.0.0
+scikit-learn>=1.5.0
+scipy>=1.14.0
+matplotlib>=3.9.0
+tqdm>=4.66.0
+requests>=2.32.0
+google-genai>=2.14.0
