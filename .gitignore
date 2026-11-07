@@ -1,3 +1,5 @@
 checkpoints/
 .venv
 __pycache__/
+proof/
+
